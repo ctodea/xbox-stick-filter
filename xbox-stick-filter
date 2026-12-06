@@ -1,0 +1,197 @@
+#!/usr/bin/python3 -I
+"""Drop the left-stick snap-back of an Xbox (Elite Series 2) controller.
+
+Releasing the left stick lets the spring fling it past centre: for one or two
+reports (~15-30 ms over Bluetooth) it points the opposite way, up to 63 % of
+full travel in measurements on 2026-12-06. A game sampling that instant reads a
+short opposite push, so Link turns round after you let go of "forward".
+
+Moving the stick to the other side by hand is just as fast to cross centre
+(0-31 ms, measured), so speed cannot tell them apart. Depth and duration can:
+  * snap-back: at most 63 % opposite, gone within 31 ms, back at centre;
+  * by hand:   past 70 % opposite within 15-60 ms, and it stays there.
+
+Rule, applied only in the WINDOW after the stick leaves a strong push:
+  * the component pointing opposite to that push is removed (sideways motion
+    is kept), unless
+  * it goes past HAND_DEPTH opposite            -> it is you: pass at once, or
+  * it stays past 25 % opposite for HAND_HOLD   -> it is you: pass.
+Everything else passes untouched. Only ABS_X/ABS_Y (left stick) are touched.
+
+Chain: xpadneo gamepad node -> this filter (grabs it, hides it from games)
+-> a uinput clone with the same name/IDs, so SDL and Steam map it as the
+same controller. No rumble through the clone (EV_FF is not forwarded: an
+unserviced FF upload would block the game).
+
+Undo: systemctl disable --now xbox-stick-filter
+"""
+import os
+import select
+import subprocess
+import sys
+import time
+
+import evdev
+from evdev import ecodes as e
+
+NAME = "Xbox Wireless Controller"
+OUT_SUFFIX = os.environ.get("XSF_SUFFIX", "")  # empty: identical name, same SDL GUID
+WINDOW = float(os.environ.get("XSF_WINDOW", "0.080"))      # s after the push ends
+HAND_DEPTH = float(os.environ.get("XSF_HAND_DEPTH", "0.75"))  # fraction of travel
+HAND_HOLD = float(os.environ.get("XSF_HAND_HOLD", "0.045"))   # s past 25 % opposite
+PUSH = 0.80   # a "strong push" is beyond this magnitude
+LEFT = 0.50   # the push has ended once the forward component falls below this
+VERBOSE = os.environ.get("XSF_VERBOSE") == "1"
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+class StickFilter:
+    """Pure logic on normalised (-1..1) left-stick samples."""
+
+    def __init__(self):
+        self.push = None        # unit vector of the last strong push
+        self.until = 0.0        # end of the snap-back window
+        self.armed = False      # window open
+        self.hold_since = None  # first time opposite > 25 % in this window
+        self.dropped = 0
+
+    def feed(self, t, x, y):
+        m = (x * x + y * y) ** 0.5
+        if m > PUSH:
+            self.push = (x / m, y / m)
+            self.armed = False
+            self.hold_since = None
+            return x, y
+        if self.push is None:
+            return x, y
+        ux, uy = self.push
+        fwd = x * ux + y * uy
+        if not self.armed and fwd < LEFT:
+            self.armed = True
+            self.until = t + WINDOW
+        if not self.armed:
+            return x, y
+        if t > self.until:
+            self.armed = False
+            self.push = None
+            return x, y
+        opp = -fwd
+        if opp <= 0:
+            return x, y
+        if opp >= HAND_DEPTH:
+            self._release()
+            return x, y
+        if opp > 0.25:
+            if self.hold_since is None:
+                self.hold_since = t
+            elif t - self.hold_since >= HAND_HOLD:
+                self._release()
+                return x, y
+        else:
+            self.hold_since = None
+        # Remove only the component pointing back along the push.
+        self.dropped += 1
+        if VERBOSE:
+            log(f"snap-back dropped: {opp * 100:.0f}% opposite")
+        return x + opp * ux, y + opp * uy
+
+    def _release(self):
+        self.armed = False
+        self.push = None
+        self.hold_since = None
+
+
+def find_source():
+    for path in evdev.list_devices():
+        try:
+            d = evdev.InputDevice(path)
+        except OSError:
+            continue
+        caps = d.capabilities()
+        if (d.name == NAME and d.info.vendor == 0x045E and e.EV_ABS in caps
+                and not (d.phys or "").startswith("py-evdev")):
+            return d
+        d.close()
+    return None
+
+
+def hide(path):
+    """Keep games from opening the grabbed original (they would see a dead pad)."""
+    subprocess.run(["setfacl", "-b", path], check=False)
+    os.chmod(path, 0o600)
+
+
+def unhide(path):
+    subprocess.run(["udevadm", "trigger", "--action=change", path], check=False)
+
+
+def run(src):
+    caps = src.capabilities(absinfo=True)
+    caps.pop(e.EV_SYN, None)
+    caps.pop(e.EV_FF, None)
+    ax, ay = src.absinfo(e.ABS_X), src.absinfo(e.ABS_Y)
+    mid_x, half_x = (ax.min + ax.max) / 2, (ax.max - ax.min) / 2
+    mid_y, half_y = (ay.min + ay.max) / 2, (ay.max - ay.min) / 2
+    out = evdev.UInput(caps, name=NAME + OUT_SUFFIX, vendor=src.info.vendor,
+                       product=src.info.product, version=src.info.version,
+                       bustype=src.info.bustype, phys="py-evdev-xbox-stick-filter")
+    src.grab()
+    hide(src.path)
+    log(f"filtering {src.path} -> {out.device.path}; window={WINDOW*1000:.0f}ms "
+        f"hand_depth={HAND_DEPTH*100:.0f}% hand_hold={HAND_HOLD*1000:.0f}ms")
+    f = StickFilter()
+    raw = {e.ABS_X: ax.value, e.ABS_Y: ay.value}
+    sent = dict(raw)
+    try:
+        for ev in src.read_loop():
+            if ev.type == e.EV_ABS and ev.code in (e.ABS_X, e.ABS_Y):
+                raw[ev.code] = ev.value
+                continue  # emitted at SYN with the filtered pair
+            if ev.type == e.EV_SYN and ev.code == e.SYN_REPORT:
+                x = (raw[e.ABS_X] - mid_x) / half_x
+                y = (raw[e.ABS_Y] - mid_y) / half_y
+                fx, fy = f.feed(ev.timestamp(), x, y)
+                vx = int(round(mid_x + fx * half_x)); vy = int(round(mid_y + fy * half_y))
+                vx = max(ax.min, min(ax.max, vx)); vy = max(ay.min, min(ay.max, vy))
+                if vx != sent[e.ABS_X]:
+                    out.write(e.EV_ABS, e.ABS_X, vx); sent[e.ABS_X] = vx
+                if vy != sent[e.ABS_Y]:
+                    out.write(e.EV_ABS, e.ABS_Y, vy); sent[e.ABS_Y] = vy
+                out.syn()
+                continue
+            if ev.type == e.EV_FF:
+                continue
+            out.write(ev.type, ev.code, ev.value)
+    finally:
+        try:
+            src.ungrab()
+        except OSError:
+            pass
+        unhide(src.path)
+        out.close()
+        log(f"stopped; snap-back samples dropped this session: {f.dropped}")
+
+
+def main():
+    while True:
+        src = find_source()
+        if src is None:
+            time.sleep(1)
+            continue
+        try:
+            run(src)
+        except OSError as err:  # controller went away (Bluetooth off, sleep)
+            log(f"lost {src.path}: {err}; rescanning")
+        finally:
+            try:
+                src.close()
+            except OSError:
+                pass
+        time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

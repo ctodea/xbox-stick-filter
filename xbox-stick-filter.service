@@ -1,0 +1,12 @@
+[Unit]
+Description=Drop the left-stick snap-back of the Xbox Elite controller (keeps manual reversals)
+Documentation=file:///usr/local/bin/xbox-stick-filter
+After=bluetooth.service systemd-udevd.service
+
+[Service]
+ExecStart=/usr/local/bin/xbox-stick-filter
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
