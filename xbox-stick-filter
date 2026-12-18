@@ -25,8 +25,10 @@ unserviced FF upload would block the game).
 
 Undo: systemctl disable --now xbox-stick-filter
 """
+import errno
 import os
-import select
+import signal
+import stat
 import subprocess
 import sys
 import time
@@ -42,6 +44,32 @@ HAND_HOLD = float(os.environ.get("XSF_HAND_HOLD", "0.045"))   # s past 25 % oppo
 PUSH = 0.80   # a "strong push" is beyond this magnitude
 LEFT = 0.50   # the push has ended once the forward component falls below this
 VERBOSE = os.environ.get("XSF_VERBOSE") == "1"
+
+UDEVADM = "/usr/bin/udevadm"
+ALLOWED_BUS = frozenset((e.BUS_USB, e.BUS_BLUETOOTH))
+ALLOWED_ABS = frozenset((
+    e.ABS_X, e.ABS_Y, e.ABS_Z,
+    e.ABS_RX, e.ABS_RY, e.ABS_RZ,
+    e.ABS_GAS, e.ABS_BRAKE,
+    e.ABS_HAT0X, e.ABS_HAT0Y,
+    e.ABS_MISC,
+    getattr(e, "ABS_PROFILE", 0x21),
+))
+ALLOWED_KEYS = frozenset((
+    *range(e.BTN_GAMEPAD, e.BTN_THUMBR + 1),
+    *range(e.BTN_DPAD_UP, e.BTN_DPAD_RIGHT + 1),
+    getattr(e, "BTN_GRIPL", 0x224),
+    getattr(e, "BTN_GRIPR", 0x225),
+    getattr(e, "BTN_GRIPL2", 0x226),
+    getattr(e, "BTN_GRIPR2", 0x227),
+    *range(e.BTN_TRIGGER_HAPPY1, e.BTN_TRIGGER_HAPPY4 + 1),
+    e.KEY_RECORD, e.KEY_BACK, e.KEY_HOMEPAGE, e.KEY_MODE,
+))
+ALLOWED_EVENTS = {
+    e.EV_ABS: ALLOWED_ABS,
+    e.EV_KEY: ALLOWED_KEYS,
+    e.EV_MSC: frozenset((e.MSC_SCAN,)),
+}
 
 
 def log(*a):
@@ -104,48 +132,106 @@ class StickFilter:
         self.hold_since = None
 
 
+def is_virtual_device(path):
+    """Return True if path is a virtual input device (e.g. uinput) or unverifiable."""
+    sysfs_dev = os.path.join("/sys/class/input", os.path.basename(path), "device")
+    try:
+        if not os.path.exists(sysfs_dev):
+            return True
+        return os.path.realpath(sysfs_dev).startswith("/sys/devices/virtual/")
+    except OSError:
+        return True
+
+
+def filter_caps(raw_caps):
+    """Keep only allowlisted gamepad capabilities for the uinput clone."""
+    out = {}
+    for ev_type, allowed in ALLOWED_EVENTS.items():
+        items = raw_caps.get(ev_type)
+        if not items:
+            continue
+        kept = [
+            item for item in items
+            if (item[0] if isinstance(item, tuple) else item) in allowed
+        ]
+        if kept:
+            out[ev_type] = kept
+    return out
+
+
 def find_source():
-    for path in evdev.list_devices():
+    for path in evdev.list_devices(writable=False):
+        if is_virtual_device(path):
+            continue
         try:
-            d = evdev.InputDevice(path)
+            d = evdev.InputDevice(path, readonly=True)
         except OSError:
             continue
-        caps = d.capabilities()
-        if (d.name == NAME and d.info.vendor == 0x045E and e.EV_ABS in caps
-                and not (d.phys or "").startswith("py-evdev")):
-            return d
+        try:
+            caps = d.capabilities()
+            abs_codes = caps.get(e.EV_ABS, ())
+            key_codes = caps.get(e.EV_KEY, ())
+            if (d.name == NAME and d.info.vendor == 0x045E
+                    and d.info.bustype in ALLOWED_BUS
+                    and not (d.phys or "").startswith("py-evdev")
+                    and e.ABS_X in abs_codes and e.ABS_Y in abs_codes
+                    and e.BTN_GAMEPAD in key_codes):
+                ax, ay = d.absinfo(e.ABS_X), d.absinfo(e.ABS_Y)
+                if ax.max > ax.min and ay.max > ay.min:
+                    return d
+        except OSError:
+            pass
         d.close()
     return None
 
 
-def hide(path):
+def hide(src):
     """Keep games from opening the grabbed original (they would see a dead pad)."""
-    subprocess.run(["setfacl", "-b", path], check=False)
-    os.chmod(path, 0o600)
+    try:
+        os.removexattr(src.fd, "system.posix_acl_access")
+    except OSError as err:
+        if err.errno not in (errno.ENODATA, errno.EOPNOTSUPP, errno.ENOTSUP):
+            raise
+    os.fchmod(src.fd, 0o600)
 
 
-def unhide(path):
-    subprocess.run(["udevadm", "trigger", "--action=change", path], check=False)
+def unhide(src):
+    try:
+        fd_st = os.fstat(src.fd)
+        path_st = os.stat(src.path)
+    except OSError:
+        return
+    if not stat.S_ISCHR(path_st.st_mode):
+        return
+    if (path_st.st_ino, path_st.st_rdev) != (fd_st.st_ino, fd_st.st_rdev):
+        return
+    subprocess.run([UDEVADM, "trigger", "--action=change", "--", src.path], check=False)
 
 
 def run(src):
-    caps = src.capabilities(absinfo=True)
-    caps.pop(e.EV_SYN, None)
-    caps.pop(e.EV_FF, None)
+    caps = filter_caps(src.capabilities(absinfo=True))
     ax, ay = src.absinfo(e.ABS_X), src.absinfo(e.ABS_Y)
+    if ax.max <= ax.min or ay.max <= ay.min:
+        raise OSError("invalid ABS_X/ABS_Y axis range")
     mid_x, half_x = (ax.min + ax.max) / 2, (ax.max - ax.min) / 2
     mid_y, half_y = (ay.min + ay.max) / 2, (ay.max - ay.min) / 2
-    out = evdev.UInput(caps, name=NAME + OUT_SUFFIX, vendor=src.info.vendor,
-                       product=src.info.product, version=src.info.version,
-                       bustype=src.info.bustype, phys="py-evdev-xbox-stick-filter")
-    src.grab()
-    hide(src.path)
-    log(f"filtering {src.path} -> {out.device.path}; window={WINDOW*1000:.0f}ms "
-        f"hand_depth={HAND_DEPTH*100:.0f}% hand_hold={HAND_HOLD*1000:.0f}ms")
     f = StickFilter()
     raw = {e.ABS_X: ax.value, e.ABS_Y: ay.value}
     sent = dict(raw)
+    out = None
+    grabbed = False
+    hidden = False
     try:
+        out = evdev.UInput(caps, name=NAME + OUT_SUFFIX, vendor=src.info.vendor,
+                           product=src.info.product, version=src.info.version,
+                           bustype=src.info.bustype, phys="py-evdev-xbox-stick-filter")
+        src.grab()
+        grabbed = True
+        hide(src)
+        hidden = True
+        out_path = out.device.path if out.device is not None else "(unknown)"
+        log(f"filtering {src.path} -> {out_path}; window={WINDOW*1000:.0f}ms "
+            f"hand_depth={HAND_DEPTH*100:.0f}% hand_hold={HAND_HOLD*1000:.0f}ms")
         for ev in src.read_loop():
             if ev.type == e.EV_ABS and ev.code in (e.ABS_X, e.ABS_Y):
                 raw[ev.code] = ev.value
@@ -162,20 +248,32 @@ def run(src):
                     out.write(e.EV_ABS, e.ABS_Y, vy); sent[e.ABS_Y] = vy
                 out.syn()
                 continue
-            if ev.type == e.EV_FF:
+            if ev.code not in ALLOWED_EVENTS.get(ev.type, ()):
                 continue
             out.write(ev.type, ev.code, ev.value)
     finally:
-        try:
-            src.ungrab()
-        except OSError:
-            pass
-        unhide(src.path)
-        out.close()
+        if grabbed:
+            try:
+                src.ungrab()
+            except OSError:
+                pass
+        if hidden:
+            unhide(src)
+        if out is not None:
+            try:
+                out.close()
+            except OSError:
+                pass
         log(f"stopped; snap-back samples dropped this session: {f.dropped}")
 
 
+def _handle_stop(signum, _frame):
+    raise SystemExit(0)
+
+
 def main():
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
     while True:
         src = find_source()
         if src is None:
